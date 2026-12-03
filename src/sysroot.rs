@@ -1,8 +1,9 @@
-use std::ops::Not as _;
-use std::path::PathBuf;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
+use sha2::{Digest, Sha256};
 
 use crate::cargo_cmd::{CargoCmd, cargo_cmd, get_env_value, rustup_auto_install_enabled};
 use crate::cli::Args;
@@ -143,8 +144,7 @@ pub fn build(args: &mut Args) -> Result<()> {
     let lib_dir = args.rust_libs_dir();
 
     std::fs::create_dir_all(&triplet_dir).context("Failed to create sysroot directories")?;
-
-    args.target.write_spec(args, &triplet_dir)?;
+    let target_spec = args.target.write_spec(args, &triplet_dir)?;
 
     check_target_spec_support(args)?;
 
@@ -205,43 +205,218 @@ pub fn build(args: &mut Args) -> Result<()> {
         }
     }
 
-    std::fs::create_dir_all(&lib_dir).context("Failed to create sysroot lib directory")?;
-
-    // Find any old artifacts in the sysroot lib directory
-    let to_remove = lib_dir
-        .read_dir()
-        .context("Failed to read sysroot lib directory")?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            let filename = path.file_name()?;
-            artifacts
-                .iter()
-                .any(|file| file.file_name() == Some(filename))
-                .not()
-                .then_some(path)
-        });
-
-    // Remove old artifacts
-    for artifact in to_remove {
-        std::fs::remove_file(artifact).context("Failed to remove old sysroot artifact")?;
-    }
-
-    // Copy new artifacts
-    for artifact in artifacts {
-        let filename = artifact.file_name().unwrap();
-        let dst = lib_dir.join(filename);
-        if !dst.exists() {
-            std::fs::copy(&artifact, dst).context("Failed to copy sysroot artifact")?;
-        }
-    }
+    args.sysroot_fingerprint = Some(install_artifacts(&lib_dir, &mut artifacts, &target_spec)?);
 
     Ok(())
 }
 
+fn file_digest(path: &Path) -> Result<sha2::digest::Output<Sha256>> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to open sysroot artifact {}", path.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .with_context(|| format!("Failed to read sysroot artifact {}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(digest.finalize())
+}
+
+fn install_artifacts(
+    lib_dir: &Path,
+    artifacts: &mut [PathBuf],
+    target_spec: &str,
+) -> Result<String> {
+    ensure!(!artifacts.is_empty(), "No sysroot artifacts were produced");
+    std::fs::create_dir_all(lib_dir).context("Failed to create sysroot lib directory")?;
+
+    for entry in lib_dir
+        .read_dir()
+        .context("Failed to read sysroot lib directory")?
+    {
+        let path = entry
+            .context("Failed to read sysroot directory entry")?
+            .path();
+        if !artifacts
+            .iter()
+            .any(|file| file.file_name() == path.file_name())
+        {
+            std::fs::remove_file(path).context("Failed to remove old sysroot artifact")?;
+        }
+    }
+
+    // Include names as well as contents, in a stable order independent of Cargo's messages.
+    artifacts.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(target_spec.as_bytes());
+    for artifact in artifacts {
+        let filename = artifact
+            .file_name()
+            .context("Invalid sysroot artifact path")?;
+        let digest = file_digest(artifact)?;
+        fingerprint.update(filename.as_encoded_bytes());
+        fingerprint.update([0]);
+        fingerprint.update(digest);
+        let dst = lib_dir.join(filename);
+        if !dst
+            .try_exists()
+            .context("Failed to check sysroot artifact")?
+            || file_digest(&dst)? != digest
+        {
+            std::fs::copy(artifact, dst).context("Failed to copy sysroot artifact")?;
+        }
+    }
+
+    Ok(format!("{:x}", fingerprint.finalize()))
+}
+
 #[cfg(test)]
 mod tests {
+    use serde_json::Value;
+
     use super::*;
+
+    #[test]
+    fn sysroot_fingerprint_tracks_contents_names_and_target_spec() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = dir.path().join("libcore.rlib");
+        let alloc = dir.path().join("liballoc.rlib");
+        let lib_dir = dir.path().join("installed");
+        std::fs::write(&core, b"core v1").unwrap();
+        std::fs::write(&alloc, b"alloc").unwrap();
+        let mut artifacts = vec![core.clone(), alloc.clone()];
+        let first = install_artifacts(&lib_dir, &mut artifacts, "target v1").unwrap();
+        let modified = std::fs::metadata(lib_dir.join("libcore.rlib"))
+            .unwrap()
+            .modified()
+            .unwrap();
+        artifacts.reverse();
+        assert_eq!(
+            first,
+            install_artifacts(&lib_dir, &mut artifacts, "target v1").unwrap()
+        );
+        assert_eq!(
+            modified,
+            std::fs::metadata(lib_dir.join("libcore.rlib"))
+                .unwrap()
+                .modified()
+                .unwrap()
+        );
+
+        std::fs::write(&core, b"core v2").unwrap();
+        let changed = install_artifacts(&lib_dir, &mut artifacts, "target v1").unwrap();
+        assert_ne!(first, changed);
+        assert_eq!(
+            std::fs::read(lib_dir.join("libcore.rlib")).unwrap(),
+            b"core v2"
+        );
+        assert_ne!(
+            changed,
+            install_artifacts(&lib_dir, &mut artifacts, "target v2").unwrap()
+        );
+
+        let renamed = dir.path().join("libcore-new.rlib");
+        std::fs::rename(core, &renamed).unwrap();
+        artifacts = vec![renamed, alloc];
+        assert_ne!(
+            changed,
+            install_artifacts(&lib_dir, &mut artifacts, "target v1").unwrap()
+        );
+        assert!(!lib_dir.join("libcore.rlib").exists());
+    }
+
+    #[test]
+    fn guest_dependency_cache_follows_sysroot_contents() {
+        use crate::CargoCommandExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = dir.path().join("Cargo.toml");
+        std::fs::create_dir(dir.path().join("dependency")).unwrap();
+        std::fs::write(
+            &manifest,
+            "[package]\nname = 'guest'\nversion = '0.1.0'\nedition = '2024'\n\
+             [lib]\npath = 'lib.rs'\n\
+             [dependencies]\ndependency = { path = 'dependency' }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("lib.rs"),
+            "#![no_std]\npub use dependency::value;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dependency/Cargo.toml"),
+            "[package]\nname = 'dependency'\nversion = '0.1.0'\nedition = '2024'\n\
+             [lib]\npath = 'lib.rs'\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("dependency/lib.rs"),
+            "#![no_std]\npub fn value() -> u32 { core::hint::black_box(42) }\n",
+        )
+        .unwrap();
+
+        let toolchain = dir.path().join("rust-toolchain.toml");
+        std::fs::write(
+            &toolchain,
+            "[toolchain]\nchannel = '1.94.1'\ncomponents = ['rust-src']\n",
+        )
+        .unwrap();
+        let mut command = crate::cargo().unwrap();
+        command
+            .toolchain_file(&toolchain)
+            .unwrap()
+            .current_dir(dir.path())
+            .env_remove("RUSTFLAGS")
+            .env_remove("CARGO_ENCODED_RUSTFLAGS")
+            .args(["build", "--manifest-path"])
+            .arg(&manifest)
+            .arg("--target-dir")
+            .arg(dir.path().join("target"));
+        let mut args = command.build_args();
+        build(&mut args).unwrap();
+
+        let dependency_is_fresh = |args: &Args| {
+            let output = cargo_cmd(&args.env)
+                .unwrap()
+                .current_dir(dir.path())
+                .args(["build", "--message-format=json"])
+                .manifest_path(&Some(manifest.clone()))
+                .populate_from_args(args, false)
+                .checked_output()
+                .unwrap();
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                .find(|message| {
+                    message["reason"] == "compiler-artifact"
+                        && message["target"]["name"] == "dependency"
+                })
+                .unwrap()["fresh"]
+                .as_bool()
+                .unwrap()
+        };
+        assert!(!dependency_is_fresh(&args));
+        let first = args.sysroot_fingerprint.clone();
+        build(&mut args).unwrap();
+        assert_eq!(first, args.sysroot_fingerprint);
+        assert!(dependency_is_fresh(&args));
+
+        // Change only the sysroot build; keep the guest's environment and paths unchanged.
+        args.env
+            .insert("RUSTFLAGS".into(), "-Cdebug-assertions=yes".into());
+        build(&mut args).unwrap();
+        args.env.remove(std::ffi::OsStr::new("RUSTFLAGS"));
+        assert_ne!(first, args.sysroot_fingerprint);
+        assert!(!dependency_is_fresh(&args));
+        assert!(dependency_is_fresh(&args));
+    }
 
     #[cfg(unix)]
     #[test]

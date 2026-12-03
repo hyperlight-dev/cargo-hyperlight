@@ -25,6 +25,8 @@ pub struct Args {
     /// Whether rustc needs `-Zunstable-options` to load the custom target
     /// specification. Detected by [`Args::prepare_sysroot`].
     pub unstable_target_spec: bool,
+    /// Content fingerprint of the prepared Rust sysroot.
+    pub sysroot_fingerprint: Option<String>,
 }
 
 pub trait WarningLevel {
@@ -170,6 +172,7 @@ impl Args {
             clang: toolchain::find_cc().ok(),
             ar: toolchain::find_ar().ok(),
             unstable_target_spec: false,
+            sysroot_fingerprint: None,
         })
     }
 }

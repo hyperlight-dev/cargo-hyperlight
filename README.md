@@ -87,6 +87,10 @@ Your binary will be built for the `x86_64-hyperlight-none` target (or `aarch64-h
 
 There's no need for any extra configuration, the command will take care of everything.
 
+Guest builds fingerprint the Rust sysroot's target specification and library
+contents. When these change, Cargo automatically rebuilds affected guest
+dependencies without requiring a clean. Unchanged sysroots retain their build cache.
+
 ## Selecting a guest toolchain from Rust
 
 When calling cargo-hyperlight as a library (for example from a host `build.rs`),
