@@ -1,6 +1,36 @@
 use std::path::Path;
 use std::process::Command;
 
+#[cfg(unix)]
+#[test]
+fn target_selection_uses_guest_compiler() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let rustc = dir.path().join("rustc");
+    for (version, suffix) in [
+        ("1.101.0", "unknown-hyperlight"),
+        ("1.94.0", "hyperlight-none"),
+    ] {
+        std::fs::write(
+            &rustc,
+            format!(
+                "#!/bin/sh\ncat <<'EOF'\nrustc {version}\nbinary: rustc\ncommit-hash: unknown\ncommit-date: unknown\nhost: x86_64-unknown-linux-gnu\nrelease: {version}\nLLVM version: 21.1.8\nEOF\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = cargo_hyperlight::cargo()
+            .unwrap()
+            .env("RUSTC", &rustc)
+            .build_args();
+        assert_eq!(
+            args.target.to_string(),
+            format!("{}-{suffix}", std::env::consts::ARCH)
+        );
+    }
+}
+
 #[test]
 fn invalid_selection_preserves_default_program() {
     let dir = tempfile::tempdir().unwrap();

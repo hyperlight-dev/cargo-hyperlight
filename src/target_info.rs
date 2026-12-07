@@ -2,12 +2,13 @@ use std::collections::HashMap;
 use std::env::consts::ARCH;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::LazyLock;
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
 
-use crate::cargo_cmd::{CargoCmd, cargo_cmd};
+use crate::cargo_cmd::{CargoCmd, cargo_cmd, get_env_value};
 use crate::cli::{Args, WarningLevel};
 
 #[derive(Clone, Debug)]
@@ -17,8 +18,7 @@ pub struct TargetInfo {
     guest_target: String,
 }
 impl TargetInfo {
-    fn new() -> Self {
-        let v = rustc_version::version().unwrap();
+    fn new(v: rustc_version::Version) -> Self {
         let suffix = if v > rustc_version::Version::parse("1.100.0").unwrap() {
             "unknown-hyperlight"
         } else {
@@ -138,7 +138,8 @@ impl std::fmt::Display for TargetInfo {
     }
 }
 
-static DEFAULT_TARGET: LazyLock<TargetInfo> = LazyLock::new(TargetInfo::new);
+static DEFAULT_TARGET: LazyLock<TargetInfo> =
+    LazyLock::new(|| TargetInfo::new(rustc_version::version().unwrap()));
 
 pub(crate) fn resolve<W: WarningLevel>(
     warn: W,
@@ -146,7 +147,25 @@ pub(crate) fn resolve<W: WarningLevel>(
     env: &HashMap<OsString, OsString>,
     cwd: &PathBuf,
 ) -> Result<TargetInfo, W::Error> {
-    (*DEFAULT_TARGET).resolve(warn, args_override, env, cwd)
+    let target = (|| -> Result<TargetInfo> {
+        let rustc = match get_env_value(env, "RUSTC") {
+            Some(rustc) => PathBuf::from(rustc),
+            None => which::which_in("rustc", get_env_value(env, "PATH"), cwd)?,
+        };
+        let mut command = Command::new(rustc);
+        command.env_clear().envs(env).current_dir(cwd);
+        let version = rustc_version::VersionMeta::for_command(command)?;
+        Ok(TargetInfo::new(version.semver))
+    })();
+    let target = match target {
+        Ok(target) => target,
+        Err(err) => warn.warning(
+            "could not query guest compiler version",
+            err,
+            (*DEFAULT_TARGET).clone(),
+        )?,
+    };
+    target.resolve(warn, args_override, env, cwd)
 }
 
 pub fn default() -> &'static TargetInfo {
