@@ -97,6 +97,11 @@ impl CargoCommandExt for std::process::Command {
         self.sysroot(args.sysroot_dir());
         self.append_rustflags("--cfg=hyperlight");
         self.append_rustflags("--check-cfg=cfg(hyperlight)");
+        if let Some(fingerprint) = &args.sysroot_fingerprint {
+            // Cargo tracks rustflags, but not the contents of --sysroot.
+            self.append_rustflags(format!("--cfg=hyperlight_sysroot=\"{fingerprint}\""));
+            self.append_rustflags("--check-cfg=cfg(hyperlight_sysroot,values(any()))");
+        }
         if args.unstable_target_spec {
             self.append_rustflags(sysroot::UNSTABLE_TARGET_SPEC_FLAG);
         }

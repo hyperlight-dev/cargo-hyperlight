@@ -74,8 +74,8 @@ impl TargetInfo {
         })
     }
 
-    pub(crate) fn write_spec(&self, args: &Args, triplet_dir: &Path) -> Result<()> {
-        if self.suffix == "hyperlight-none" {
+    pub(crate) fn write_spec(&self, args: &Args, triplet_dir: &Path) -> Result<String> {
+        let spec = if self.suffix == "hyperlight-none" {
             // We are using the old downstream targets, so we need to
             // write all our modifications into a spec json.
             let base_target = format!("{}-unknown-none", self.arch);
@@ -108,14 +108,17 @@ impl TargetInfo {
             };
             spec.extend(custom);
             spec.remove("rustc-abi");
+            spec
+        } else {
+            get_base_spec(args, &self.guest_target)?
+        };
 
-            std::fs::write(
-                triplet_dir.join("target.json"),
-                serde_json::to_string_pretty(&spec).unwrap(),
-            )
-            .context("Failed to write target spec file")?
+        let target_spec = serde_json::to_string_pretty(&spec)?;
+        if self.suffix == "hyperlight-none" {
+            std::fs::write(triplet_dir.join("target.json"), &target_spec)
+                .context("Failed to write target spec file")?;
         }
-        Ok(())
+        Ok(target_spec)
     }
 
     pub(crate) fn is_x86_64(&self) -> bool {
@@ -190,4 +193,43 @@ fn get_base_spec(args: &Args, triplet: impl AsRef<str>) -> Result<Map<String, Va
         .context("Failed to get base target spec")?;
 
     serde_json::from_slice(&output.stdout).context("Failed to parse target spec JSON")
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn serialized_specs_cover_custom_and_builtin_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cargo = dir.path().join("cargo");
+        std::fs::write(
+            &cargo,
+            "#!/bin/sh\nprintf '%s\\n' '{\"llvm-target\":\"test-target\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut args = crate::cargo().unwrap().build_args();
+        args.env.insert("CARGO".into(), cargo.into_os_string());
+
+        for (version, custom) in [
+            (rustc_version::Version::new(1, 94, 0), true),
+            (rustc_version::Version::new(1, 101, 0), false),
+        ] {
+            let target = TargetInfo::new(version);
+            let triplet_dir = dir.path().join(&target);
+            std::fs::create_dir(&triplet_dir).unwrap();
+            let spec = target.write_spec(&args, &triplet_dir).unwrap();
+            let value: Value = serde_json::from_str(&spec).unwrap();
+            assert_eq!(value["llvm-target"], "test-target");
+            let spec_file = triplet_dir.join("target.json");
+            if custom {
+                assert_eq!(std::fs::read_to_string(spec_file).unwrap(), spec);
+            } else {
+                assert!(!spec_file.exists());
+            }
+        }
+    }
 }
