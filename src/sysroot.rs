@@ -52,7 +52,9 @@ fn cargo_version(args: &Args) -> Result<semver::Version> {
 /// Asks rustc to print the configuration of the hyperlight target, which forces
 /// it to load the custom target specification from the sysroot.
 fn probe_target_spec(args: &Args, extra_flags: &[&str]) -> Result<Output> {
-    let rustc = match get_env_value(&args.env, "RUSTC") {
+    let rustc = match get_env_value(&args.env, "RUSTC")
+        .or_else(|| get_env_value(&args.env, "CARGO_BUILD_RUSTC"))
+    {
         Some(rustc) => PathBuf::from(rustc),
         None => which::which("rustc").context("Failed to find rustc")?,
     };
@@ -240,6 +242,38 @@ pub fn build(args: &mut Args) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn target_spec_probe_honors_cargo_build_rustc() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let configured_rustc = dir.path().join("configured-rustc");
+        let explicit_rustc = dir.path().join("explicit-rustc");
+        for (path, code) in [(&configured_rustc, 42), (&explicit_rustc, 43)] {
+            std::fs::write(path, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut args = crate::cargo().unwrap().build_args();
+        args.env.remove(std::ffi::OsStr::new("RUSTC"));
+        args.env.insert(
+            "CARGO_BUILD_RUSTC".into(),
+            configured_rustc.into_os_string(),
+        );
+        assert_eq!(
+            probe_target_spec(&args, &[]).unwrap().status.code(),
+            Some(42)
+        );
+
+        args.env
+            .insert("RUSTC".into(), explicit_rustc.into_os_string());
+        assert_eq!(
+            probe_target_spec(&args, &[]).unwrap().status.code(),
+            Some(43)
+        );
+    }
 
     #[cfg(unix)]
     #[test]

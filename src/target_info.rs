@@ -148,10 +148,11 @@ pub(crate) fn resolve<W: WarningLevel>(
     cwd: &PathBuf,
 ) -> Result<TargetInfo, W::Error> {
     let target = (|| -> Result<TargetInfo> {
-        let rustc = match get_env_value(env, "RUSTC") {
-            Some(rustc) => PathBuf::from(rustc),
-            None => which::which_in("rustc", get_env_value(env, "PATH"), cwd)?,
-        };
+        let rustc =
+            match get_env_value(env, "RUSTC").or_else(|| get_env_value(env, "CARGO_BUILD_RUSTC")) {
+                Some(rustc) => PathBuf::from(rustc),
+                None => which::which_in("rustc", get_env_value(env, "PATH"), cwd)?,
+            };
         let mut command = Command::new(rustc);
         command.env_clear().envs(env).current_dir(cwd);
         let version = rustc_version::VersionMeta::for_command(command)?;

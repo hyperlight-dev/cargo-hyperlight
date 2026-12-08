@@ -20,14 +20,18 @@ fn target_selection_uses_guest_compiler() {
         )
         .unwrap();
         std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let args = cargo_hyperlight::cargo()
-            .unwrap()
-            .env("RUSTC", &rustc)
-            .build_args();
-        assert_eq!(
-            args.target.to_string(),
-            format!("{}-{suffix}", std::env::consts::ARCH)
-        );
+        for key in ["RUSTC", "CARGO_BUILD_RUSTC"] {
+            let mut command = cargo_hyperlight::cargo().unwrap();
+            command.env_remove("RUSTC").env(key, &rustc);
+            if key == "RUSTC" {
+                command.env("CARGO_BUILD_RUSTC", "nonexistent-configured-rustc");
+            }
+            assert_eq!(
+                command.build_args().target.to_string(),
+                format!("{}-{suffix}", std::env::consts::ARCH),
+                "{key}"
+            );
+        }
     }
 }
 
