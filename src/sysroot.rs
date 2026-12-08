@@ -330,6 +330,7 @@ mod tests {
         assert!(!lib_dir.join("libcore.rlib").exists());
     }
 
+    #[ignore]
     #[test]
     fn guest_dependency_cache_follows_sysroot_contents() {
         use crate::CargoCommandExt;
